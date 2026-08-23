@@ -55,6 +55,14 @@ BASE_REPO   := 7thsw/photonarium-base
 # Variant tags we publish
 VARIANT_TAGS := latest cpu cu118 cu126 cu128 intel arm64
 
+# Version tags are built as <version>-<suffix>. 'latest' is a floating alias,
+# not a suffix, so it is excluded. Derived from VARIANT_TAGS so a new variant
+# only has to be declared once.
+empty :=
+space := $(empty) $(empty)
+VARIANT_SUFFIXES  := $(filter-out latest,$(VARIANT_TAGS))
+VARIANT_SUFFIX_RE := $(subst $(space),|,$(VARIANT_SUFFIXES))
+
 # =============================================================================
 # Marker files for dependency tracking
 # =============================================================================
@@ -371,53 +379,72 @@ push: push-latest push-cu118 push-cu126 push-cu128 push-intel push-arm64  ## Pus
 # Cleanup
 # =============================================================================
 
+# Repositories that can hold locally-tagged images.
+#
+# The variant list must include $(DOCKER_REPO): the push-* targets run
+# `docker tag` locally before pushing, so those mirror tags stay behind on this
+# machine. Docker frees an image's layers only when its LAST tag is removed, so
+# every tag on an image has to go together or the clean reclaims nothing.
+# Removing them here is local-only and does not touch DockerHub.
+VARIANT_REPOS := $(IMAGE_NAME) $(DOCKER_REPO)
+BASE_REPOS    := $(BASE_IMAGE) $(BASE_REPO)
+
+# Internal: remove every local tag found in the repositories named by $(REPOS).
+#
+# Tags are discovered from Docker rather than reconstructed from $(VERSION).
+# $(VERSION) comes from `git describe`, which appends -<N>-g<hash> as soon as a
+# commit lands after the release tag, so a v1.2.8-beta image built at the tag
+# becomes unmatchable once development continues past it.
+#
+# Docker's repository filter is an exact match, so $(IMAGE_NAME) never picks up
+# $(BASE_IMAGE) -- `clean` genuinely leaves the base images alone.
+.PHONY: _rmtags
+_rmtags:
+	@tags=""; \
+	for repo in $(REPOS); do \
+		found=$$(docker images --format '{{.Repository}}:{{.Tag}}' "$$repo" 2>/dev/null \
+			| grep -v ':<none>$$'); \
+		if [ -n "$$found" ]; then tags="$$tags $$found"; fi; \
+	done; \
+	if [ -z "$$tags" ]; then \
+		echo "  (no matching images)"; \
+	else \
+		for t in $$tags; do echo "  $$t"; done; \
+		docker rmi $$tags >/dev/null 2>&1 || true; \
+		still=""; \
+		for t in $$tags; do \
+			if docker image inspect "$$t" >/dev/null 2>&1; then still="$$still $$t"; fi; \
+		done; \
+		if [ -n "$$still" ]; then \
+			echo ""; \
+			echo "  WARNING: still present (in use by a running container?):"; \
+			for t in $$still; do echo "    $$t"; done; \
+			echo "  Stop the container ('make down') and re-run."; \
+		fi; \
+	fi
+
 clean:  ## Remove variant images (keeps base images for faster rebuilds)
 	@echo "Removing variant images..."
-	-@docker rmi $(IMAGE_NAME):latest 2>/dev/null || true
-	-@docker rmi $(IMAGE_NAME):cpu 2>/dev/null || true
-	-@docker rmi $(IMAGE_NAME):cu118 2>/dev/null || true
-	-@docker rmi $(IMAGE_NAME):cu126 2>/dev/null || true
-	-@docker rmi $(IMAGE_NAME):cu128 2>/dev/null || true
-	-@docker rmi $(IMAGE_NAME):intel 2>/dev/null || true
-	-@docker rmi $(IMAGE_NAME):arm64 2>/dev/null || true
-	-@docker rmi $(IMAGE_NAME):$(VERSION)-cpu 2>/dev/null || true
-	-@docker rmi $(IMAGE_NAME):$(VERSION)-cu118 2>/dev/null || true
-	-@docker rmi $(IMAGE_NAME):$(VERSION)-cu126 2>/dev/null || true
-	-@docker rmi $(IMAGE_NAME):$(VERSION)-cu128 2>/dev/null || true
-	-@docker rmi $(IMAGE_NAME):$(VERSION)-intel 2>/dev/null || true
-	-@docker rmi $(IMAGE_NAME):$(VERSION)-arm64 2>/dev/null || true
+	@$(MAKE) --no-print-directory _rmtags REPOS="$(VARIANT_REPOS)"
 	@rm -f $(CPU_MARKER) $(CU118_MARKER) $(CU126_MARKER) $(CU128_MARKER) $(INTEL_MARKER) $(ARM64_MARKER)
 	@echo "Done. Base images retained for faster rebuilds."
 
 clean-all:  ## Remove all images, markers, and prune Docker build cache
 	@echo "Removing all Photonarium images..."
-	-@docker rmi $(BASE_IMAGE):x64 2>/dev/null || true
-	-@docker rmi $(BASE_IMAGE):arm64 2>/dev/null || true
-	-@docker rmi $(BASE_IMAGE):latest 2>/dev/null || true
-	-@docker rmi $(IMAGE_NAME):latest 2>/dev/null || true
-	-@docker rmi $(IMAGE_NAME):cpu 2>/dev/null || true
-	-@docker rmi $(IMAGE_NAME):cu118 2>/dev/null || true
-	-@docker rmi $(IMAGE_NAME):cu126 2>/dev/null || true
-	-@docker rmi $(IMAGE_NAME):cu128 2>/dev/null || true
-	-@docker rmi $(IMAGE_NAME):intel 2>/dev/null || true
-	-@docker rmi $(IMAGE_NAME):arm64 2>/dev/null || true
-	-@docker rmi $(IMAGE_NAME):$(VERSION)-cpu 2>/dev/null || true
-	-@docker rmi $(IMAGE_NAME):$(VERSION)-cu118 2>/dev/null || true
-	-@docker rmi $(IMAGE_NAME):$(VERSION)-cu126 2>/dev/null || true
-	-@docker rmi $(IMAGE_NAME):$(VERSION)-cu128 2>/dev/null || true
-	-@docker rmi $(IMAGE_NAME):$(VERSION)-intel 2>/dev/null || true
-	-@docker rmi $(IMAGE_NAME):$(VERSION)-arm64 2>/dev/null || true
+	@$(MAKE) --no-print-directory _rmtags REPOS="$(VARIANT_REPOS) $(BASE_REPOS)"
 	@rm -rf $(MARKER_DIR)
 	docker builder prune -f
 	@echo "Done."
 
 prune:  ## Remove old images, keeping the latest release and any newer builds
 	@echo "Pruning old $(IMAGE_NAME) images..."
-	@# Find the newest release version (no git-describe -N-gHEX suffix)
+	@# Find the newest release version (no git-describe -N-gHEX suffix).
+	@# Only $(IMAGE_NAME) carries version tags -- push-* mirrors the floating
+	@# variant tags only, so $(DOCKER_REPO) never has a v* tag to inspect.
 	@latest=$$(docker images $(IMAGE_NAME) --format '{{.CreatedAt}}\t{{.Tag}}' 2>/dev/null \
-		| grep '	v' | sort -r \
+		| awk -F'\t' '$$2 ~ /^v/' | sort -r \
 		| awk -F'\t' '{print $$2}' \
-		| sed -E 's/-(cpu|cu118|cu126|cu128|intel|arm64)$$//' \
+		| sed -E 's/-($(VARIANT_SUFFIX_RE))$$//' \
 		| grep -vE -- '-[0-9]+-g[0-9a-f]+$$' \
 		| awk '!seen[$$0]++' \
 		| head -1); \
@@ -430,17 +457,50 @@ prune:  ## Remove old images, keeping the latest release and any newer builds
 			| grep '^v' | sort -u); do \
 			case "$$tag" in "$$latest"*) continue ;; esac; \
 			echo "  Removing $(IMAGE_NAME):$$tag"; \
-			docker rmi "$(IMAGE_NAME):$$tag" 2>/dev/null || true; \
+			docker rmi "$(IMAGE_NAME):$$tag" >/dev/null 2>&1 || true; \
 			removed=$$((removed + 1)); \
 		done; \
 		if [ "$$removed" -eq 0 ]; then \
-			echo "No old images to remove."; \
+			echo "No old image tags to remove."; \
 		else \
 			echo "Removed $$removed image tag(s)."; \
 		fi; \
 	fi
+	@# Drop $(DOCKER_REPO) mirror tags left behind by push-*.
+	@#
+	@# push-* runs `docker tag` locally before pushing, so every push leaves a
+	@# mirror tag on this machine. When a later build moves the $(IMAGE_NAME)
+	@# tags onto a new image, that mirror stays pointing at the superseded one.
+	@# Docker frees layers only when an image's LAST tag goes, so removing the
+	@# version tags above reclaims nothing while the mirror still holds it.
+	@#
+	@# A mirror whose image carries no $(IMAGE_NAME) tag is exactly that
+	@# leftover. Removal is local-only: DockerHub is untouched and the next
+	@# push-* recreates the tag. Skipped entirely when nothing has been built
+	@# locally, so a plain `docker pull` of $(DOCKER_REPO) is never pruned.
+	@ids=$$(docker images $(IMAGE_NAME) --format '{{.ID}}' 2>/dev/null | sort -u); \
+	if [ -z "$$ids" ]; then \
+		echo "No local $(IMAGE_NAME) builds; leaving $(DOCKER_REPO) tags alone."; \
+	else \
+		current=" $$(printf '%s' "$$ids" | tr '\n' ' ') "; \
+		stale=""; \
+		for pair in $$(docker images $(DOCKER_REPO) --format '{{.ID}}@{{.Repository}}:{{.Tag}}' 2>/dev/null); do \
+			id=$${pair%%@*}; tag=$${pair#*@}; \
+			case "$$tag" in *':<none>') continue ;; esac; \
+			case "$$current" in *" $$id "*) continue ;; esac; \
+			stale="$$stale $$tag"; \
+		done; \
+		if [ -z "$$stale" ]; then \
+			echo "No stale $(DOCKER_REPO) mirror tags."; \
+		else \
+			for t in $$stale; do echo "  Removing stale mirror $$t"; done; \
+			docker rmi $$stale >/dev/null 2>&1 || true; \
+		fi; \
+	fi
+	@# Only Photonarium variant images carry io.photonarium.variant, so other
+	@# projects' dangling images on this machine are left alone.
 	@before=$$(docker system df --format '{{.Size}}' | head -1); \
-	docker image prune -f > /dev/null 2>&1; \
+	docker image prune -f --filter label=io.photonarium.variant > /dev/null 2>&1; \
 	after=$$(docker system df --format '{{.Size}}' | head -1); \
 	echo "Images: $$before → $$after"
 
